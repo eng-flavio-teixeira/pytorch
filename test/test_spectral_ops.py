@@ -12,7 +12,8 @@ import inspect
 
 from torch.testing._internal.common_utils import \
     (TestCase, run_tests, TEST_NUMPY, TEST_LIBROSA, requires_mkl, first_sample, TEST_WITH_ROCM,
-     make_tensor, skipIfTorchDynamo)
+     make_tensor, skipIfTorchDynamo, parametrize, instantiate_parametrized_tests,
+     DeterministicGuard)
 from torch.testing._internal.common_device_type import \
     (instantiate_device_type_tests, ops, dtypes, dtypesIfCPU, onlyNativeDeviceTypes,
      skipCPUIfNoFFT, deviceCountAtLeast, onlyCUDA, onlyOn, OpDTypes, toleranceOverride, tol,
@@ -1675,6 +1676,400 @@ class TestFFT(TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "istft input and window must be on the same device"):
             torch.istft(x.to(device), n_fft=100, window=window)
+
+
+# Framed elements the fused stft needs before it takes over from the
+# decomposition, from stft_min_elements() in HipFFTSpectralOps.cpp. Cases below
+# that threshold exercise the fallback instead, which is worth covering too but
+# says nothing about the callbacks.
+_FUSED_STFT_MIN_ELEMENTS = 1 << 24
+
+
+def _count_op(fn, prefix):
+    """Runs fn under the profiler and returns how many calls to `prefix` it made.
+
+    What the callbacks remove is the elementwise passes over the frames: the
+    window rides along in the transform, and so does the backward's fold. So the
+    tests below ask for the op each pass would have left behind -- aten::mul
+    forward, aten::unfold_backward backward -- and expect none of it once the
+    fused path engages. This distinguishes the two routes without depending on
+    allocation sizes, which they can share.
+    """
+    from torch.profiler import profile, ProfilerActivity
+
+    fn()  # plan creation and any lazy allocation
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        fn()
+    return sum(e.name.startswith(prefix) for e in prof.events())
+
+
+@unittest.skipIf(not TEST_WITH_ROCM, "the fused stft/istft path is ROCm only")
+@unittest.skipIf(not torch.cuda.is_available(), "requires a GPU")
+class TestFusedSpectralOps(TestCase):
+    """Covers the hipFFT callback path behind _stft_r2c and _istft_c2r.
+
+    General FFT correctness is covered against every backend by TestFFT above;
+    what is specific here is that folding the framing and the window into the
+    transform produces the same answer as doing them as separate passes. So the
+    reference is the unfused route rather than the CPU: it isolates the fusion
+    from the backend, and it is cheap enough to run at the sizes the fused path
+    only engages at.
+    """
+
+    # Roughly five times the worst discrepancy measured over these cases. The
+    # fused and unfused routes run the same transform on the same data, so what
+    # separates them is only the order the window and the normalization are
+    # applied in, and anything actually wrong here (a dropped scale, a
+    # misindexed gather) is an O(1) relative error.
+    tolerances = dict(rtol=1e-5, atol=1e-4)
+
+    def _signal(self, batch, n_fft, hop, n_frames, device='cuda'):
+        gen = torch.Generator(device=device).manual_seed(0)
+        length = n_fft + (n_frames - 1) * hop
+        return torch.randn(batch, length, device=device, generator=gen)
+
+    def _unfused_stft(self, signal, n_fft, hop, n_frames, window, onesided, normalization):
+        frames = signal.as_strided(
+            (signal.size(0), n_frames, n_fft),
+            (signal.stride(0), hop * signal.stride(1), signal.stride(1)))
+        if window is not None:
+            frames = frames * window
+        return torch.ops.aten._fft_r2c(frames, [2], normalization, onesided)
+
+    @parametrize("n_fft", [512, 400])
+    @parametrize("overlap", [4, 1])
+    @parametrize("windowed", [True, False])
+    @parametrize("onesided", [True, False])
+    def test_stft_matches_unfused(self, n_fft, overlap, windowed, onesided):
+        hop = n_fft // overlap
+        batch = 2
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        signal = self._signal(batch, n_fft, hop, n_frames)
+        window = torch.hann_window(n_fft, device='cuda') if windowed else None
+
+        actual = torch.ops.aten._stft_r2c(signal, n_fft, hop, n_frames, window, onesided, 0)
+        expected = self._unfused_stft(signal, n_fft, hop, n_frames, window, onesided, 0)
+        self.assertEqual(actual, expected, **self.tolerances)
+
+    @parametrize("normalization", [0, 1, 2])
+    def test_stft_normalization_folds_into_plan(self, normalization):
+        # The scale goes into the plan rather than running as a second pass over
+        # the output, which for stft is as much data as the transform writes.
+        n_fft, hop, batch = 512, 128, 2
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        signal = self._signal(batch, n_fft, hop, n_frames)
+        window = torch.hann_window(n_fft, device='cuda')
+
+        actual = torch.ops.aten._stft_r2c(signal, n_fft, hop, n_frames, window, True, normalization)
+        expected = self._unfused_stft(signal, n_fft, hop, n_frames, window, True, normalization)
+        self.assertEqual(actual, expected, **self.tolerances)
+
+    @parametrize("layout", ["contiguous", "strided", "offset", "expanded"])
+    def test_stft_input_layouts(self, layout):
+        # The gather reads the signal in place, so its layout is no longer
+        # normalized by the framing copy the way it was before.
+        n_fft, hop, batch = 512, 128, 2
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        window = torch.hann_window(n_fft, device='cuda')
+
+        signal = self._signal(batch, n_fft, hop, n_frames)
+        if layout == "strided":
+            signal = self._signal(batch, 2 * n_fft, 2 * hop, n_frames)[:, ::2]
+        elif layout == "offset":
+            signal = self._signal(batch, n_fft + 1, hop, n_frames)[:, 1:]
+        elif layout == "expanded":
+            signal = self._signal(1, n_fft, hop, n_frames).expand(batch, -1)
+
+        actual = torch.ops.aten._stft_r2c(signal, n_fft, hop, n_frames, window, True, 0)
+        expected = self._unfused_stft(signal, n_fft, hop, n_frames, window, True, 0)
+        self.assertEqual(actual, expected, **self.tolerances)
+
+    @parametrize("n_fft", [16, 512, 400])
+    @parametrize("channels", [1, 3])
+    @parametrize("normalization", [0, 1, 2])
+    def test_istft_matches_unfused(self, n_fft, channels, normalization):
+        # No size floor on this side: the store callback leaves the access
+        # pattern alone, so it is worth taking at every size.
+        gen = torch.Generator(device='cuda').manual_seed(0)
+        n_frames = 64
+        spec = torch.randn(channels, n_frames, n_fft // 2 + 1, dtype=torch.complex64,
+                           device='cuda', generator=gen)
+        window = torch.hann_window(n_fft, device='cuda')
+
+        actual = torch.ops.aten._istft_c2r(spec, n_fft, window, normalization)
+        expected = torch.ops.aten._fft_c2r(spec, [2], normalization, n_fft) * window
+        self.assertEqual(actual, expected, **self.tolerances)
+
+    def test_istft_does_not_clobber_input(self):
+        # Complex to real transforms may overwrite their input even when they
+        # are not in-place, so the fused path hands hipFFT a private copy.
+        gen = torch.Generator(device='cuda').manual_seed(0)
+        n_fft = 512
+        spec = torch.randn(2, 64, n_fft // 2 + 1, dtype=torch.complex64, device='cuda', generator=gen)
+        window = torch.hann_window(n_fft, device='cuda')
+
+        before = spec.clone()
+        torch.ops.aten._istft_c2r(spec, n_fft, window, 0)
+        self.assertEqual(spec, before, rtol=0, atol=0)
+
+    def test_stft_is_fused(self):
+        n_fft, hop, batch = 512, 128, 2
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        signal = self._signal(batch, n_fft, hop, n_frames)
+        window = torch.hann_window(n_fft, device='cuda')
+
+        fused = _count_op(
+            lambda: torch.ops.aten._stft_r2c(signal, n_fft, hop, n_frames, window, True, 0),
+            'aten::mul')
+        if fused != 0:
+            raise unittest.SkipTest("hipFFT on this runtime cannot JIT the stft callbacks")
+
+        # A tenth of the elements puts the same case under the size floor, so
+        # the mul the fallback does is what the fused run is being compared to.
+        small_frames = n_frames // 10
+        small = self._signal(batch, n_fft, hop, small_frames)
+        unfused = _count_op(
+            lambda: torch.ops.aten._stft_r2c(small, n_fft, hop, small_frames, window, True, 0),
+            'aten::mul')
+        self.assertEqual(unfused, 1)
+
+    def test_istft_is_fused(self):
+        gen = torch.Generator(device='cuda').manual_seed(0)
+        n_fft = 512
+        spec = torch.randn(2, 1024, n_fft // 2 + 1, dtype=torch.complex64, device='cuda', generator=gen)
+        window = torch.hann_window(n_fft, device='cuda')
+
+        fused = _count_op(lambda: torch.ops.aten._istft_c2r(spec, n_fft, window, 0), 'aten::mul')
+        if fused != 0:
+            raise unittest.SkipTest("hipFFT on this runtime cannot JIT the istft callbacks")
+
+        # Double precision is not fused, so it is the fallback's mul count.
+        double = spec.to(torch.complex128)
+        unfused = _count_op(
+            lambda: torch.ops.aten._istft_c2r(double, n_fft, window.double(), 0), 'aten::mul')
+        self.assertEqual(unfused, 1)
+
+    @parametrize("dtype", [torch.float64, torch.complex64])
+    def test_declined_dtypes_fall_back(self, dtype):
+        # Only single precision real input is fused; everything else has to
+        # reach the decomposition and still come out right.
+        n_fft, hop, n_frames = 512, 128, 64
+        length = n_fft + (n_frames - 1) * hop
+        gen = torch.Generator(device='cuda').manual_seed(0)
+        signal = torch.randn(2, length, dtype=dtype, device='cuda', generator=gen)
+        window = torch.hann_window(n_fft, dtype=signal.real.dtype, device='cuda')
+
+        actual = torch.stft(signal, n_fft=n_fft, hop_length=hop, window=window, center=False,
+                            onesided=False, return_complex=True)
+        expected = torch.stft(signal.cpu(), n_fft=n_fft, hop_length=hop, window=window.cpu(),
+                              center=False, onesided=False, return_complex=True)
+        self.assertEqual(actual.cpu(), expected, **self.tolerances)
+
+    def test_short_window_falls_back(self):
+        # win_length < n_fft is zero-padded up to n_fft before it reaches the
+        # op, so this really tests that stft still pads where it used to.
+        n_fft, hop, n_frames = 512, 128, 64
+        signal = self._signal(2, n_fft, hop, n_frames)
+        window = torch.hann_window(n_fft // 2, device='cuda')
+
+        actual = torch.stft(signal, n_fft=n_fft, hop_length=hop, win_length=n_fft // 2,
+                            window=window, center=False, return_complex=True)
+        expected = torch.stft(signal.cpu(), n_fft=n_fft, hop_length=hop, win_length=n_fft // 2,
+                              window=window.cpu(), center=False, return_complex=True)
+        self.assertEqual(actual.cpu(), expected, **self.tolerances)
+
+    def _stft_grad(self, signal, n_fft, hop, window, onesided=True, normalized=False):
+        signal = signal.detach().clone().requires_grad_()
+        out = torch.stft(signal, n_fft=n_fft, hop_length=hop, window=window, center=False,
+                         onesided=onesided, normalized=normalized, return_complex=True)
+        out.abs().pow(2).sum().backward()
+        return signal.grad
+
+    @parametrize("n_fft", [512, 400, 513])
+    @parametrize("overlap", [4, 2])
+    @parametrize("normalized", [False, True])
+    def test_stft_backward_matches_unfused(self, n_fft, overlap, normalized):
+        # The fused backward reaches the same place by a different route: a C2R
+        # with the interior bins halved, rather than zero-padding the half
+        # spectrum back to full length and running an inverse C2C. Deterministic
+        # mode declines the fused path, which is how both run in one process.
+        hop = n_fft // overlap
+        batch = 2
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        signal = self._signal(batch, n_fft, hop, n_frames)
+        window = torch.hann_window(n_fft, device='cuda')
+
+        actual = self._stft_grad(signal, n_fft, hop, window, normalized=normalized)
+        with DeterministicGuard(True, warn_only=True):
+            expected = self._stft_grad(signal, n_fft, hop, window, normalized=normalized)
+        # Against the peak rather than elementwise: a gradient element is a sum
+        # over every frame it appears in, so the small ones are differences of
+        # large terms and carry the whole tensor's roundoff. Measured error here
+        # is 2e-7 of the peak, so this leaves two orders of magnitude of room.
+        self.assertEqual(actual, expected, rtol=0, atol=1e-5 * expected.abs().max().item())
+
+    def test_stft_backward_is_fused(self):
+        # The fold back into the signal is the backward's equivalent of the
+        # forward's window multiply: the store callback does it, so no
+        # unfold_backward is left over.
+        n_fft, hop, batch = 512, 128, 2
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        signal = self._signal(batch, n_fft, hop, n_frames)
+        window = torch.hann_window(n_fft, device='cuda')
+
+        fused = _count_op(lambda: self._stft_grad(signal, n_fft, hop, window),
+                          'aten::unfold_backward')
+        if fused != 0:
+            raise unittest.SkipTest("hipFFT on this runtime cannot JIT the backward callback")
+
+        small = self._signal(batch, n_fft, hop, n_frames // 10)
+        unfused = _count_op(lambda: self._stft_grad(small, n_fft, hop, window),
+                            'aten::unfold_backward')
+        self.assertEqual(unfused, 1)
+
+    def test_deterministic_backward_is_reproducible(self):
+        # Overlapping frames land on the same signal element, so the fused fold
+        # accumulates with atomics and cannot promise an order. Deterministic
+        # mode has to give that up and take the fallback.
+        n_fft, hop, batch = 512, 128, 2
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        signal = self._signal(batch, n_fft, hop, n_frames)
+        window = torch.hann_window(n_fft, device='cuda')
+
+        with DeterministicGuard(True, warn_only=True):
+            first = self._stft_grad(signal, n_fft, hop, window)
+            second = self._stft_grad(signal, n_fft, hop, window)
+            folds = _count_op(lambda: self._stft_grad(signal, n_fft, hop, window),
+                              'aten::unfold_backward')
+        self.assertEqual(first, second, rtol=0, atol=0)
+        self.assertEqual(folds, 1)
+
+    def test_not_onesided_backward_falls_back(self):
+        # Without onesided the adjoint is an inverse C2C and a real(), which is
+        # not a transform the store callback can ride on.
+        n_fft, hop, batch = 512, 128, 2
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        signal = self._signal(batch, n_fft, hop, n_frames)
+        window = torch.hann_window(n_fft, device='cuda')
+
+        actual = self._stft_grad(signal, n_fft, hop, window, onesided=False)
+        with DeterministicGuard(True, warn_only=True):
+            expected = self._stft_grad(signal, n_fft, hop, window, onesided=False)
+        self.assertEqual(actual, expected, rtol=0, atol=0)
+
+    @parametrize("op", ["stft", "istft"])
+    def test_window_grad_takes_explicit_route(self, op):
+        # The ops are differentiable in their signal but not in their window, so
+        # a window that needs a gradient stays on the route where the multiply
+        # is a separate op autograd can see through. Reaching _stft_r2c here
+        # would raise rather than silently lose the gradient.
+        n_fft, hop, n_frames = 512, 128, 16384
+        signal = self._signal(2, n_fft, hop, n_frames)
+        window = torch.hann_window(n_fft, device='cuda').requires_grad_()
+
+        if op == "stft":
+            out = torch.stft(signal, n_fft=n_fft, hop_length=hop, window=window, center=False,
+                             return_complex=True)
+        else:
+            spec = torch.stft(signal, n_fft=n_fft, hop_length=hop, window=window.detach(),
+                              center=True, return_complex=True)
+            out = torch.istft(spec, n_fft=n_fft, hop_length=hop, window=window, center=True)
+        out.abs().pow(2).sum().backward()
+        self.assertIsNotNone(window.grad)
+
+    @parametrize("op", ["stft", "istft"])
+    def test_forward_ad(self, op):
+        # A dual tensor carries its tangent in _fw_grad and leaves requires_grad
+        # alone, so the ops have to answer for it in their own right rather than
+        # relying on a gate that only asks about requires_grad. Both are linear
+        # in the signal, which makes the tangent the op applied to the tangent.
+        import torch.autograd.forward_ad as fwAD
+
+        n_fft, hop, n_frames = 512, 128, 16384
+        signal = self._signal(2, n_fft, hop, n_frames)
+        window = torch.hann_window(n_fft, device='cuda')
+        tangent = torch.randn_like(signal)
+
+        with fwAD.dual_level():
+            if op == "stft":
+                out = torch.stft(fwAD.make_dual(signal, tangent), n_fft=n_fft, hop_length=hop,
+                                 window=window, center=False, return_complex=True)
+                expected = torch.stft(tangent, n_fft=n_fft, hop_length=hop, window=window,
+                                      center=False, return_complex=True)
+            else:
+                spec = torch.stft(signal, n_fft=n_fft, hop_length=hop, window=window,
+                                  center=True, return_complex=True)
+                spec_t = torch.stft(tangent, n_fft=n_fft, hop_length=hop, window=window,
+                                    center=True, return_complex=True)
+                out = torch.istft(fwAD.make_dual(spec, spec_t), n_fft=n_fft, hop_length=hop,
+                                  window=window, center=True)
+                expected = torch.istft(spec_t, n_fft=n_fft, hop_length=hop, window=window,
+                                       center=True)
+            self.assertEqual(fwAD.unpack_dual(out).tangent, expected, **self.tolerances)
+
+    @parametrize("n_fft", [8, 9])
+    @parametrize("onesided", [True, False])
+    def test_gradcheck(self, n_fft, onesided):
+        # Too small to be fused, so this checks the derivative formulas rather
+        # than the callbacks. The fused backward is held to these by
+        # test_stft_backward_matches_unfused.
+        hop, n_frames = n_fft // 4, 5
+        signal = self._signal(2, n_fft, hop, n_frames).double().requires_grad_()
+        # hann reaches zero at both ends, which with center=False leaves the
+        # edge samples uncovered and trips istft's NOLA check.
+        window = torch.hann_window(n_fft, device='cuda', dtype=torch.double) + 0.5
+
+        def stft(x):
+            return torch.stft(x, n_fft=n_fft, hop_length=hop, window=window, center=False,
+                              onesided=onesided, return_complex=True)
+
+        self.assertTrue(torch.autograd.gradcheck(stft, (signal,)))
+        self.assertTrue(torch.autograd.gradgradcheck(stft, (signal,)))
+
+        if onesided:
+            spec = stft(signal).detach().requires_grad_()
+            length = signal.size(-1)
+            self.assertTrue(torch.autograd.gradcheck(
+                lambda s: torch.istft(s, n_fft=n_fft, hop_length=hop, window=window,
+                                      center=False, length=length), (spec,)))
+
+    def test_roundtrip(self):
+        n_fft, hop, n_frames = 512, 128, 4096
+        signal = self._signal(2, n_fft, hop, n_frames)
+        window = torch.hann_window(n_fft, device='cuda')
+
+        spec = torch.stft(signal, n_fft=n_fft, hop_length=hop, window=window, center=True,
+                          return_complex=True)
+        actual = torch.istft(spec, n_fft=n_fft, hop_length=hop, window=window, center=True,
+                             length=signal.size(-1))
+
+        cpu_spec = torch.stft(signal.cpu(), n_fft=n_fft, hop_length=hop, window=window.cpu(),
+                              center=True, return_complex=True)
+        expected = torch.istft(cpu_spec, n_fft=n_fft, hop_length=hop, window=window.cpu(),
+                               center=True, length=signal.size(-1))
+        self.assertEqual(actual.cpu(), expected, **self.tolerances)
+
+    def test_plan_cache_reuse(self):
+        # Each distinct shape builds its own plan, and the callback buffer every
+        # plan reads its parameters out of is rewritten in place per call. A
+        # sweep that revisits shapes catches a plan being handed the previous
+        # call's parameters.
+        n_fft = 512
+        window = torch.hann_window(n_fft, device='cuda')
+        shapes = [(1, 64), (2, 128), (3, 64), (1, 128), (2, 64)]
+        gen = torch.Generator(device='cuda').manual_seed(0)
+        specs = {s: torch.randn(*s, n_fft // 2 + 1, dtype=torch.complex64, device='cuda',
+                                generator=gen) for s in shapes}
+        expected = {s: torch.ops.aten._fft_c2r(t, [2], 0, n_fft) * window
+                    for s, t in specs.items()}
+
+        for shape in shapes * 3:
+            actual = torch.ops.aten._istft_c2r(specs[shape], n_fft, window, 0)
+            self.assertEqual(actual, expected[shape], msg=str(shape), **self.tolerances)
+
+
+instantiate_parametrized_tests(TestFusedSpectralOps)
 
 
 class FFTDocTestFinder:

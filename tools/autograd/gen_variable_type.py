@@ -303,6 +303,7 @@ GRADIENT_IMPLEMENTED_FOR_COMPLEX = {
     "_linalg_svd",
     "_fft_c2c",
     "_fft_r2c",
+    "_stft_r2c",
     "linalg_solve",
     "sqrt",
     "stack",

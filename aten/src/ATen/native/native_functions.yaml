@@ -5784,6 +5784,35 @@
 
 - func: dstack.out(Tensor[] tensors, *, Tensor(a!) out) -> Tensor(a!)
 
+# The real-input core of stft: frames a (batch, signal) tensor, windows it and
+# transforms the frames. Exists as an op so a backend can fuse the framing and
+# the window into the transform; the default implementation is the
+# decomposition, and only ROCm overrides it. Not differentiable -- stft only
+# routes here when no graph is being recorded.
+- func: _stft_r2c(Tensor self, int n_fft, int hop_length, int n_frames, Tensor? window, bool onesided, int normalization) -> Tensor
+  variants: function
+  dispatch:
+    CompositeExplicitAutograd: _stft_r2c
+
+# The complex-input core of istft: transforms (channel, n_frames, n_fft / 2 + 1)
+# back to frames and applies the synthesis window. Exists as an op so a backend
+# can fuse the window into the transform; the default implementation is the
+# decomposition, and only ROCm overrides it. Not differentiable -- istft only
+# routes here when no graph is being recorded.
+- func: _istft_c2r(Tensor self, int n_fft, Tensor window, int normalization) -> Tensor
+  variants: function
+  dispatch:
+    CompositeExplicitAutograd: _istft_c2r
+
+# Gradient of _stft_r2c with respect to its signal. Exists as an op for the same
+# reason the forward does: a backend can fuse the window and the overlap-add
+# into the inverse transform. signal_length is the size of the signal the frames
+# came from, which the frames alone do not determine.
+- func: _stft_r2c_backward(Tensor grad_output, int n_fft, int hop_length, int n_frames, Tensor? window, bool onesided, int normalization, SymInt signal_length) -> Tensor
+  variants: function
+  dispatch:
+    CompositeExplicitAutograd: _stft_r2c_backward
+
 # Overload without center & pad mode, needed for forward-compatibility
 - func: stft(Tensor self, int n_fft, int? hop_length=None, int? win_length=None, Tensor? window=None, bool normalized=False, bool? onesided=None, bool? return_complex=None, bool? align_to_window=None) -> Tensor
   variants: function, method

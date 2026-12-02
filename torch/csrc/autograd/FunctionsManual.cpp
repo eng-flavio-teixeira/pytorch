@@ -5155,6 +5155,91 @@ Tensor fft_r2c_backward(
       at::_fft_c2c(complex_full_grad, dim, normalization, /*forward=*/false));
 }
 
+// The stft ops are bilinear in their signal and their window, so their forward
+// derivative has a term for each. The window term is almost always absent --
+// stft keeps a window that needs a gradient on its explicit route, so these
+// only see the window of a signal-only dual -- and skipping it there matters,
+// because it is a whole second transform. An undefined window_t means there is
+// no window at all, which is not the same as a window of zeros.
+static bool jvp_term_is_zero(const Tensor& t) {
+  return !t.defined() || t._is_zerotensor();
+}
+
+Tensor stft_r2c_jvp(
+    const Tensor& self_p,
+    const Tensor& self_t,
+    const Tensor& window_p,
+    const Tensor& window_t,
+    int64_t n_fft,
+    int64_t hop_length,
+    int64_t n_frames,
+    bool onesided,
+    int64_t normalization) {
+  auto result = at::_stft_r2c(
+      self_t, n_fft, hop_length, n_frames, window_p, onesided, normalization);
+  if (jvp_term_is_zero(window_t)) {
+    return result;
+  }
+  return result +
+      at::_stft_r2c(
+             self_p,
+             n_fft,
+             hop_length,
+             n_frames,
+             window_t,
+             onesided,
+             normalization);
+}
+
+Tensor stft_r2c_backward_jvp(
+    const Tensor& grad_output_p,
+    const Tensor& grad_output_t,
+    const Tensor& window_p,
+    const Tensor& window_t,
+    int64_t n_fft,
+    int64_t hop_length,
+    int64_t n_frames,
+    bool onesided,
+    int64_t normalization,
+    const c10::SymInt& signal_length) {
+  auto result = at::_stft_r2c_backward_symint(
+      grad_output_t,
+      n_fft,
+      hop_length,
+      n_frames,
+      window_p,
+      onesided,
+      normalization,
+      signal_length);
+  if (jvp_term_is_zero(window_t)) {
+    return result;
+  }
+  return result +
+      at::_stft_r2c_backward_symint(
+             grad_output_p,
+             n_fft,
+             hop_length,
+             n_frames,
+             window_t,
+             onesided,
+             normalization,
+             signal_length);
+}
+
+Tensor istft_c2r_jvp(
+    const Tensor& self_p,
+    const Tensor& self_t,
+    const Tensor& window_p,
+    const Tensor& window_t,
+    int64_t n_fft,
+    int64_t normalization) {
+  auto result = at::_istft_c2r(self_t, n_fft, window_p, normalization);
+  if (jvp_term_is_zero(window_t)) {
+    return result;
+  }
+  return result + at::_istft_c2r(self_p, n_fft, window_t, normalization);
+}
+
 // Helper for batchnorm_double_backward
 static Tensor sum_exclude_dim1(const Tensor& to_sum, bool keepdim = true) {
   auto r = to_sum.sum(0, keepdim);

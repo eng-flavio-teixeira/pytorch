@@ -804,6 +804,34 @@ Tensor fft_c2r_backward(
     const Tensor& grad,
     IntArrayRef dim,
     int64_t normalization);
+Tensor stft_r2c_jvp(
+    const Tensor& self_p,
+    const Tensor& self_t,
+    const Tensor& window_p,
+    const Tensor& window_t,
+    int64_t n_fft,
+    int64_t hop_length,
+    int64_t n_frames,
+    bool onesided,
+    int64_t normalization);
+Tensor stft_r2c_backward_jvp(
+    const Tensor& grad_output_p,
+    const Tensor& grad_output_t,
+    const Tensor& window_p,
+    const Tensor& window_t,
+    int64_t n_fft,
+    int64_t hop_length,
+    int64_t n_frames,
+    bool onesided,
+    int64_t normalization,
+    const c10::SymInt& signal_length);
+Tensor istft_c2r_jvp(
+    const Tensor& self_p,
+    const Tensor& self_t,
+    const Tensor& window_p,
+    const Tensor& window_t,
+    int64_t n_fft,
+    int64_t normalization);
 Tensor constant_pad_nd_backward(const Tensor& grad, c10::SymIntArrayRef pad);
 std::tuple<Tensor, Tensor> cholesky_solve_backward(
     const Tensor& grad_x,

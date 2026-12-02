@@ -2996,6 +2996,26 @@
   self: _fft_c2c_symint(grad, dim, normalization, !forward)
   result: auto_linear
 
+# These are bilinear in (self, window), so no auto_linear: it would feed the
+# window's tangent in where the window belongs. A window that needs a gradient
+# stays on stft's explicit route, which is why only the forward formulas carry
+# the window term.
+- name: _stft_r2c(Tensor self, int n_fft, int hop_length, int n_frames, Tensor? window, bool onesided, int normalization) -> Tensor
+  self: _stft_r2c_backward_symint(grad, n_fft, hop_length, n_frames, window, onesided, normalization, self.sym_size(1))
+  window: not_implemented("_stft_r2c window")
+  result: stft_r2c_jvp(self_p, self_t, window_p, window_t, n_fft, hop_length, n_frames, onesided, normalization)
+
+# Linear in grad_output, and its adjoint is the forward it is the adjoint of.
+- name: _stft_r2c_backward(Tensor grad_output, int n_fft, int hop_length, int n_frames, Tensor? window, bool onesided, int normalization, SymInt signal_length) -> Tensor
+  grad_output: _stft_r2c(grad, n_fft, hop_length, n_frames, window, onesided, normalization)
+  window: not_implemented("_stft_r2c_backward window")
+  result: stft_r2c_backward_jvp(grad_output_p, grad_output_t, window_p, window_t, n_fft, hop_length, n_frames, onesided, normalization, signal_length)
+
+- name: _istft_c2r(Tensor self, int n_fft, Tensor window, int normalization) -> Tensor
+  self: fft_c2r_backward(grad * window, {self.dim() - 1}, normalization)
+  window: not_implemented("_istft_c2r window")
+  result: istft_c2r_jvp(self_p, self_t, window_p, window_t, n_fft, normalization)
+
 - name: unbind.int(Tensor(a -> *) self, int dim=0) -> Tensor(a)[]
   dispatch:
     Default:
