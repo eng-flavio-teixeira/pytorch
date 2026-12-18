@@ -432,6 +432,7 @@ def _core_aten_decompositions_post_autograd() -> dict[
             aten.isneginf,
             aten.isposinf,
             aten._istft_c2r,
+            aten._istft_c2r_backward,
             aten.l1_loss,
             aten._lazy_clone,
             aten._test_parallel_materialize,

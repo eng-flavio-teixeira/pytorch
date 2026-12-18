@@ -5161,8 +5161,18 @@ Tensor fft_r2c_backward(
 // only see the window of a signal-only dual -- and skipping it there matters,
 // because it is a whole second transform. An undefined window_t means there is
 // no window at all, which is not the same as a window of zeros.
-static bool jvp_term_is_zero(const Tensor& t) {
-  return !t.defined() || t._is_zerotensor();
+template <typename Op>
+static Tensor stft_bilinear_jvp(
+    const Op& op,
+    const Tensor& self_p,
+    const Tensor& self_t,
+    const Tensor& window_p,
+    const Tensor& window_t) {
+  auto result = op(self_t, window_p);
+  if (!window_t.defined() || window_t._is_zerotensor()) {
+    return result;
+  }
+  return result + op(self_p, window_t);
 }
 
 Tensor stft_r2c_jvp(
@@ -5175,20 +5185,11 @@ Tensor stft_r2c_jvp(
     int64_t n_frames,
     bool onesided,
     int64_t normalization) {
-  auto result = at::_stft_r2c(
-      self_t, n_fft, hop_length, n_frames, window_p, onesided, normalization);
-  if (jvp_term_is_zero(window_t)) {
-    return result;
-  }
-  return result +
-      at::_stft_r2c(
-             self_p,
-             n_fft,
-             hop_length,
-             n_frames,
-             window_t,
-             onesided,
-             normalization);
+  auto op = [&](const Tensor& self, const Tensor& window) {
+    return at::_stft_r2c(
+        self, n_fft, hop_length, n_frames, window, onesided, normalization);
+  };
+  return stft_bilinear_jvp(op, self_p, self_t, window_p, window_t);
 }
 
 Tensor stft_r2c_backward_jvp(
@@ -5202,28 +5203,19 @@ Tensor stft_r2c_backward_jvp(
     bool onesided,
     int64_t normalization,
     const c10::SymInt& signal_length) {
-  auto result = at::_stft_r2c_backward_symint(
-      grad_output_t,
-      n_fft,
-      hop_length,
-      n_frames,
-      window_p,
-      onesided,
-      normalization,
-      signal_length);
-  if (jvp_term_is_zero(window_t)) {
-    return result;
-  }
-  return result +
-      at::_stft_r2c_backward_symint(
-             grad_output_p,
-             n_fft,
-             hop_length,
-             n_frames,
-             window_t,
-             onesided,
-             normalization,
-             signal_length);
+  auto op = [&](const Tensor& grad_output, const Tensor& window) {
+    return at::_stft_r2c_backward_symint(
+        grad_output,
+        n_fft,
+        hop_length,
+        n_frames,
+        window,
+        onesided,
+        normalization,
+        signal_length);
+  };
+  return stft_bilinear_jvp(
+      op, grad_output_p, grad_output_t, window_p, window_t);
 }
 
 Tensor istft_c2r_jvp(
@@ -5233,11 +5225,24 @@ Tensor istft_c2r_jvp(
     const Tensor& window_t,
     int64_t n_fft,
     int64_t normalization) {
-  auto result = at::_istft_c2r(self_t, n_fft, window_p, normalization);
-  if (jvp_term_is_zero(window_t)) {
-    return result;
-  }
-  return result + at::_istft_c2r(self_p, n_fft, window_t, normalization);
+  auto op = [&](const Tensor& self, const Tensor& window) {
+    return at::_istft_c2r(self, n_fft, window, normalization);
+  };
+  return stft_bilinear_jvp(op, self_p, self_t, window_p, window_t);
+}
+
+Tensor istft_c2r_backward_jvp(
+    const Tensor& grad_output_p,
+    const Tensor& grad_output_t,
+    const Tensor& window_p,
+    const Tensor& window_t,
+    int64_t n_fft,
+    int64_t normalization) {
+  auto op = [&](const Tensor& grad_output, const Tensor& window) {
+    return at::_istft_c2r_backward(grad_output, n_fft, window, normalization);
+  };
+  return stft_bilinear_jvp(
+      op, grad_output_p, grad_output_t, window_p, window_t);
 }
 
 // Helper for batchnorm_double_backward

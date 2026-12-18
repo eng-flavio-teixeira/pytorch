@@ -4,6 +4,10 @@
 import torch
 import unittest
 import math
+import os
+import subprocess
+import sys
+import textwrap
 from contextlib import contextmanager
 from itertools import product
 import itertools
@@ -1957,6 +1961,133 @@ class TestFusedSpectralOps(TestCase):
         with DeterministicGuard(True, warn_only=True):
             expected = self._stft_grad(signal, n_fft, hop, window, onesided=False)
         self.assertEqual(actual, expected, rtol=0, atol=0)
+
+    def _istft_grad(self, spec, n_fft, hop, window, length):
+        spec = spec.detach().clone().requires_grad_()
+        torch.istft(spec, n_fft=n_fft, hop_length=hop, window=window, center=False,
+                    length=length).pow(2).sum().backward()
+        return spec.grad
+
+    @parametrize("n_fft", [512, 400, 513])
+    @parametrize("overlap", [4, 2, 1])
+    def test_istft_backward_matches_unfused(self, n_fft, overlap):
+        # istft folds its frames into the signal, so the fold's own adjoint
+        # hands the backward an overlapping view of the signal rather than a
+        # packed block of frames. Windowing and transforming that is the stft
+        # forward, down to the callback, which is why the backward fuses with
+        # no device code of its own.
+        hop = n_fft // overlap
+        batch = 2
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        length = n_fft + (n_frames - 1) * hop
+        window = torch.hann_window(n_fft, device='cuda') + 0.5
+        spec = torch.stft(self._signal(batch, n_fft, hop, n_frames), n_fft=n_fft, hop_length=hop,
+                          window=window, center=False, return_complex=True)
+
+        actual = self._istft_grad(spec, n_fft, hop, window, length)
+        expected = self._istft_grad(spec.cpu(), n_fft, hop, window.cpu(), length)
+        self.assertEqual(actual.cpu(), expected,
+                         rtol=0, atol=1e-5 * expected.abs().max().item())
+
+    def test_istft_backward_is_fused(self):
+        # Unfused, the window multiply materializes the frames and the R2C
+        # reads them straight back; fused, the load callback gathers and
+        # windows in one pass and there is no separate transform left.
+        n_fft, hop, batch = 512, 128, 2
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        length = n_fft + (n_frames - 1) * hop
+        window = torch.hann_window(n_fft, device='cuda') + 0.5
+        spec = torch.stft(self._signal(batch, n_fft, hop, n_frames), n_fft=n_fft, hop_length=hop,
+                          window=window, center=False, return_complex=True)
+
+        fused = _count_op(lambda: self._istft_grad(spec, n_fft, hop, window, length),
+                          'aten::_fft_r2c')
+        if fused != 0:
+            raise unittest.SkipTest("hipFFT on this runtime cannot JIT the backward callback")
+
+        small_frames = n_frames // 10
+        small_length = n_fft + (small_frames - 1) * hop
+        unfused = _count_op(
+            lambda: self._istft_grad(spec[:, :, :small_frames], n_fft, hop, window, small_length),
+            'aten::_fft_r2c')
+        self.assertEqual(unfused, 1)
+
+    def test_chunked_matches_unchunked(self):
+        # The callbacks index in 32 bits, so a transform past that is split into
+        # blocks of channels. The real threshold is 16 GiB of float, more than
+        # most cards carry, so the split is driven by the override -- which is
+        # read once per process, hence the subprocess. Without this the chunk
+        # loop is unreachable on every machine we have.
+        n_fft, hop, batch = 512, 128, 3
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        per_channel = n_frames * n_fft
+        script = textwrap.dedent(f"""
+            import torch
+            n_fft, hop, batch, n_frames = {n_fft}, {hop}, {batch}, {n_frames}
+            length = n_fft + (n_frames - 1) * hop
+            gen = torch.Generator().manual_seed(0)
+            signal = torch.randn(batch, length, generator=gen)
+            window = torch.hann_window(n_fft) + 0.5
+            kw = dict(n_fft=n_fft, hop_length=hop, center=False, return_complex=True)
+
+            def grads(dev):
+                w = window.to(dev)
+                x = signal.to(dev).detach().clone().requires_grad_()
+                spec = torch.stft(x, window=w, **kw)
+                out = torch.istft(spec, n_fft=n_fft, hop_length=hop, window=w,
+                                  center=False, length=length)
+                out.pow(2).sum().backward()
+                return spec.detach().cpu(), out.detach().cpu(), x.grad.cpu()
+
+            for a, b in zip(grads('cuda'), grads('cpu')):
+                torch.testing.assert_close(a, b, rtol=0, atol=1e-5 * b.abs().max())
+
+            # Chunking has to keep the fused path, not quietly hand back to the
+            # fallback, which would make the comparison above pass for the wrong
+            # reason. All four fused ops run their own transform, so a generic
+            # one appearing means at least one of them declined.
+            generic = ('aten::_fft_r2c', 'aten::_fft_c2r', 'aten::_fft_c2c')
+            grads('cuda')
+            with torch.profiler.profile() as prof:
+                grads('cuda')
+            left = {{e.key: e.count for e in prof.key_averages() if e.key in generic}}
+            if left:
+                raise AssertionError(f'fell back to the unfused path: {{left}}')
+        """)
+        # One channel per execution, then a split with a remainder, then none.
+        for limit in (per_channel, 2 * per_channel, None):
+            env = os.environ.copy()
+            if limit is None:
+                env.pop("TORCH_ROCM_HIPFFT_INDEX_LIMIT", None)
+            else:
+                env["TORCH_ROCM_HIPFFT_INDEX_LIMIT"] = str(limit)
+            done = subprocess.run([sys.executable, "-c", script], env=env,
+                                  capture_output=True, text=True, check=False)
+            self.assertEqual(done.returncode, 0,
+                             f"limit={limit} failed:\n{done.stdout}\n{done.stderr}")
+
+    def test_roundtrip_backward(self):
+        # An stft feeding an istft is the one case where both fused backwards
+        # run in the same graph, and it is also the case that hands the stft
+        # backward a transposed gradient, since stft transposes its output.
+        n_fft, hop, batch = 512, 128, 2
+        n_frames = -(-_FUSED_STFT_MIN_ELEMENTS // (batch * n_fft))
+        length = n_fft + (n_frames - 1) * hop
+        window = torch.hann_window(n_fft, device='cuda') + 0.5
+        signal = self._signal(batch, n_fft, hop, n_frames)
+
+        def grads(signal, window):
+            signal = signal.detach().clone().requires_grad_()
+            spec = torch.stft(signal, n_fft=n_fft, hop_length=hop, window=window, center=False,
+                              return_complex=True)
+            torch.istft(spec, n_fft=n_fft, hop_length=hop, window=window, center=False,
+                        length=length).pow(2).sum().backward()
+            return signal.grad
+
+        actual = grads(signal, window)
+        expected = grads(signal.cpu(), window.cpu())
+        self.assertEqual(actual.cpu(), expected,
+                         rtol=0, atol=1e-5 * expected.abs().max().item())
 
     @parametrize("op", ["stft", "istft"])
     def test_window_grad_takes_explicit_route(self, op):

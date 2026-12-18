@@ -304,6 +304,7 @@ GRADIENT_IMPLEMENTED_FOR_COMPLEX = {
     "_fft_c2c",
     "_fft_r2c",
     "_stft_r2c",
+    "_istft_c2r_backward",
     "linalg_solve",
     "sqrt",
     "stack",

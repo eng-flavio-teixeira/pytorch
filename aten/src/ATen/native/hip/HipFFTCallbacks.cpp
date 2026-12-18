@@ -51,6 +51,19 @@ bool hipfft_callbacks_available() {
     if (c10::utils::check_env("TORCH_ROCM_DISABLE_HIPFFT_CALLBACKS") == true) {
       return false;
     }
+    // rocFFT below 1.0.41 returns wrong results for batched 1-D transforms whose
+    // length has a large prime factor, which is exactly the shape stft issues:
+    // one transform per frame, batched over every frame and channel. hipFFT
+    // first offered hipfftXtSetJITCallback one release earlier, so the probe
+    // below would happily light the fused path up on top of that bug. The
+    // version has to be the runtime's, not the one this was built against, and
+    // hipfftGetVersion reports rocFFT's as major * 10000 + minor * 100 + patch.
+    constexpr int kMinRocFFTVersion = 10041;
+    int rocfft_version = 0;
+    if (hipfftGetVersion(&rocfft_version) != HIPFFT_SUCCESS ||
+        rocfft_version < kMinRocFFTVersion) {
+      return false;
+    }
     // Making the plan is what compiles the callback, so a throwaway plan answers
     // the question without anything having to run on the device. Shaped like the
     // transform stft issues, to keep the probe on the path it is predicting.

@@ -23,15 +23,18 @@
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/_istft_c2r_backward_native.h>
 #include <ATen/ops/_istft_c2r_native.h>
 #include <ATen/ops/_stft_r2c_backward_native.h>
 #include <ATen/ops/_stft_r2c_native.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/full.h>
+#include <ATen/ops/mul.h>
 #include <ATen/ops/ones.h>
 #include <ATen/ops/zeros.h>
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -68,8 +71,23 @@ int64_t stft_min_elements() {
   return value;
 }
 
+// Largest index a callback can form, since they all do their arithmetic in 32
+// bits. Anything bigger is split into chunks of channels that each fit. The
+// override exists so the split can be tested: the real limit is 16 GiB of
+// float, which is more memory than most cards have.
+int64_t stft_index_limit() {
+  static const int64_t value = [] {
+    const auto env = c10::utils::get_env("TORCH_ROCM_HIPFFT_INDEX_LIMIT");
+    return env.has_value() ? std::stoll(*env) : int64_t{std::numeric_limits<uint32_t>::max()};
+  }();
+  return value;
+}
+
+// `extra_scale` rides along in the plan's scale factor, for callers whose
+// transform carries a constant the normalization does not account for.
 Tensor stft_r2c_hipfft(const Tensor& self, int64_t n_fft, int64_t hop_length, int64_t n_frames,
-                       const Tensor& window, bool onesided, int64_t normalization) {
+                       const Tensor& window, bool onesided, int64_t normalization,
+                       double extra_scale = 1.0) {
   // Single precision only: hipFFT takes the callback's element type from the
   // plan, and the SPIR-V module only defines the float entry points.
   if (self.dim() != 2 || hop_length <= 0 || self.scalar_type() != ScalarType::Float) {
@@ -106,13 +124,21 @@ Tensor stft_r2c_hipfft(const Tensor& self, int64_t n_fft, int64_t hop_length, in
     signal = signal.clone(MemoryFormat::Contiguous);
   }
 
-  // The callbacks do their index arithmetic in 32 bits: both the offset hipFFT
-  // hands out and the signal index it is mapped to have to fit.
-  const int64_t max_index = (batch - 1) * signal.stride(0) + (n_frames - 1) * hop_length + n_fft;
-  const int64_t index_limit = std::numeric_limits<uint32_t>::max();
-  if (framed_elements > index_limit || max_index > index_limit) {
+  // The callbacks do their index arithmetic in 32 bits, so both the offset
+  // hipFFT hands out and the signal index it is mapped to have to fit. Channels
+  // are independent, so a transform too big for that is run as several, each
+  // over a block of channels with the pointers advanced to its start. One
+  // channel that does not fit on its own is past what this can split.
+  const int64_t index_limit = stft_index_limit();
+  const int64_t frame_span = (n_frames - 1) * hop_length + n_fft;
+  if (n_frames * n_fft > index_limit || frame_span > index_limit) {
     return {};
   }
+  int64_t chunk = index_limit / (n_frames * n_fft);
+  if (signal.stride(0) > 0) {
+    chunk = std::min(chunk, 1 + (index_limit - frame_span) / signal.stride(0));
+  }
+  chunk = std::min(chunk, batch);
 
   // Folding an all-ones window in is exact, and keeps this to one code path.
   const auto window_ = window.defined() ? window.contiguous() : at::ones({n_fft}, self.options());
@@ -137,14 +163,18 @@ Tensor stft_r2c_hipfft(const Tensor& self, int64_t n_fft, int64_t hop_length, in
 
   // Normalization rides along in the plan rather than as a second pass over the
   // output, which for stft is as much data as the transform itself writes.
-  HipFFTParams params(n_fft, batch * n_frames, /*in_stride=*/1, /*in_distance=*/n_fft,
-      /*out_stride=*/1, /*out_distance=*/output.stride(1), HipFFTTransformType::R2C,
-      ScalarType::Float,
-      pow2 ? HipFFTCallbackKind::LoadGatherPow2 : HipFFTCallbackKind::LoadGather,
-      fft_normalization_scale(normalization, n_fft));
-
-  run_hipfft_plan(params, signal.const_data_ptr(), output.mutable_data_ptr(), &cb_data,
-                  self.device().index());
+  const auto* in = signal.const_data_ptr<float>();
+  auto* out = output.mutable_data_ptr<c10::complex<float>>();
+  for (int64_t c0 = 0; c0 < batch; c0 += chunk) {
+    const int64_t n = std::min(chunk, batch - c0);
+    HipFFTParams params(n_fft, n * n_frames, /*in_stride=*/1, /*in_distance=*/n_fft,
+        /*out_stride=*/1, /*out_distance=*/output.stride(1), HipFFTTransformType::R2C,
+        ScalarType::Float,
+        pow2 ? HipFFTCallbackKind::LoadGatherPow2 : HipFFTCallbackKind::LoadGather,
+        extra_scale * fft_normalization_scale(normalization, n_fft));
+    run_hipfft_plan(params, in + c0 * signal.stride(0), out + c0 * output.stride(0), &cb_data,
+                    self.device().index());
+  }
 
   if (!onesided) {
     at::native::_fft_fill_with_conjugate_symmetry_(output, {2});
@@ -188,42 +218,99 @@ Tensor stft_r2c_backward_hipfft(const Tensor& grad_output, int64_t n_fft, int64_
     return {};
   }
 
-  const int64_t index_limit = std::numeric_limits<uint32_t>::max();
-  if (framed_elements > index_limit || batch * signal_length > index_limit) {
+  // Split into blocks of channels that each fit the callback's 32-bit indexing,
+  // as the forward does.
+  const int64_t index_limit = stft_index_limit();
+  if (n_frames * n_fft > index_limit || signal_length > index_limit) {
     return {};
   }
+  const int64_t chunk =
+      std::min({index_limit / (n_frames * n_fft), index_limit / signal_length, batch});
 
-  // Halving the interior bins is also what gives hipFFT the private, contiguous
-  // input a C2R needs, since it may destroy what it reads (gh-34551).
+  // Halving the interior bins is also what gives hipFFT the private input a C2R
+  // needs, since it may destroy what it reads (gh-34551). The destination is
+  // spelled out rather than left to the multiply, because the plan reads it as
+  // packed (frame, bin) blocks and a multiply hands back whatever layout the
+  // gradient came in with -- transposed, when an stft feeds an istft.
   auto scale = at::full({n_fft / 2 + 1}, 0.5, grad_output.options().dtype(ScalarType::Float));
   scale.narrow(0, 0, 1).fill_(1.0);
   if (n_fft % 2 == 0) {
     scale.narrow(0, n_fft / 2, 1).fill_(1.0);
   }
-  const auto input = grad_output.mul(scale);
+  auto input = at::empty(grad_output.sizes(), grad_output.options());
+  at::mul_out(input, grad_output, scale);
 
   const auto window_ =
       window.defined() ? window.contiguous() : at::ones({n_fft}, scale.options());
   auto signal = at::zeros({batch, signal_length}, scale.options());
-  // hipFFT needs an output buffer even though the store callback sends every
-  // element to `signal` instead. Nothing is ever written here.
-  auto discard = at::empty({framed_elements}, scale.options());
+  // The store callback sends every element to `signal`, but hipFFT still needs
+  // an output buffer: for some transform lengths rocFFT borrows it as scratch
+  // between kernels instead of asking for a work area. Measured on rocFFT
+  // 1.0.41: untouched at n_fft 512, 4096 and 8192, fully written at 16384 and
+  // at 7000 but not 8000, so there is no shape of it that is safe to shrink.
+  auto discard = at::empty({chunk * n_frames * n_fft}, scale.options());
 
   HipFFTCallbackData cb_data = {};
   cb_data.window = window_.const_data_ptr<float>();
-  cb_data.signal = signal.mutable_data_ptr<float>();
   cb_data.n_fft = static_cast<uint32_t>(n_fft);
   cb_data.n_frames = static_cast<uint32_t>(n_frames);
   cb_data.hop = static_cast<uint32_t>(hop_length);
   cb_data.signal_stride = static_cast<uint32_t>(signal_length);
 
-  HipFFTParams params(n_fft, batch * n_frames, /*in_stride=*/1, /*in_distance=*/input.stride(1),
-      /*out_stride=*/1, /*out_distance=*/n_fft, HipFFTTransformType::C2R, ScalarType::Float,
-      HipFFTCallbackKind::StoreOverlapAdd, fft_normalization_scale(normalization, n_fft));
-
-  run_hipfft_plan(params, input.const_data_ptr(), discard.mutable_data_ptr(), &cb_data,
-                  grad_output.device().index());
+  const auto* in = input.const_data_ptr<c10::complex<float>>();
+  auto* signal_base = signal.mutable_data_ptr<float>();
+  for (int64_t c0 = 0; c0 < batch; c0 += chunk) {
+    const int64_t n = std::min(chunk, batch - c0);
+    // The destination is the one thing a chunk cannot inherit: it rides in the
+    // callback data rather than in the execute call.
+    cb_data.signal = signal_base + c0 * signal_length;
+    HipFFTParams params(n_fft, n * n_frames, /*in_stride=*/1, /*in_distance=*/input.stride(1),
+        /*out_stride=*/1, /*out_distance=*/n_fft, HipFFTTransformType::C2R, ScalarType::Float,
+        HipFFTCallbackKind::StoreOverlapAdd, fft_normalization_scale(normalization, n_fft));
+    run_hipfft_plan(params, in + c0 * input.stride(0), discard.mutable_data_ptr(), &cb_data,
+                    grad_output.device().index());
+  }
   return signal;
+}
+
+// Adjoint of istft_c2r_hipfft, which is the stft forward in disguise. The
+// gradient reaches here as the overlapping view of the signal that the fold's
+// own adjoint produced, so windowing it and transforming it is exactly the
+// gather stft does -- same callback, same plan shape, and the frames never have
+// to be written out. What is left over is the conjugate-symmetry doubling,
+// which folds into the plan's scale factor.
+Tensor istft_c2r_backward_hipfft(const Tensor& grad_output, int64_t n_fft, const Tensor& window,
+                                 int64_t normalization) {
+  if (grad_output.dim() != 3 || grad_output.size(2) != n_fft) {
+    return {};
+  }
+  // The gather reads the signal with unit stride and steps between frames by
+  // one offset, so anything else about the layout it cannot describe. A
+  // contiguous gradient lands here too, as the degenerate hop == n_fft case.
+  const int64_t hop_length = grad_output.stride(1);
+  if (grad_output.stride(2) != 1 || hop_length <= 0 || grad_output.stride(0) < 0) {
+    return {};
+  }
+
+  const int64_t channels = grad_output.size(0);
+  const int64_t n_frames = grad_output.size(1);
+  const int64_t span = (n_frames - 1) * hop_length + n_fft;
+  const auto signal = grad_output.as_strided({channels, span}, {grad_output.stride(0), 1});
+
+  // Every bin whose mirror falls outside the onesided range carries that
+  // mirror's gradient as well, so the interior doubles. Doubling in the plan
+  // and halving the two bins that keep their value costs two small writes
+  // rather than a pass over the whole spectrum, and both scales are exact.
+  auto out = stft_r2c_hipfft(signal, n_fft, hop_length, n_frames, window, /*onesided=*/true,
+                             normalization, /*extra_scale=*/2.0);
+  if (!out.defined()) {
+    return {};
+  }
+  out.narrow(2, 0, 1).mul_(0.5);
+  if (n_fft % 2 == 0) {
+    out.narrow(2, out.size(2) - 1, 1).mul_(0.5);
+  }
+  return out;
 }
 
 Tensor istft_c2r_hipfft(const Tensor& self, int64_t n_fft, const Tensor& window,
@@ -240,10 +327,13 @@ Tensor istft_c2r_hipfft(const Tensor& self, int64_t n_fft, const Tensor& window,
   if (channels <= 0 || n_frames <= 0 || self.size(2) != n_fft / 2 + 1) {
     return {};
   }
-  // The callback does its index arithmetic in 32 bits.
-  if (channels * n_frames * n_fft > std::numeric_limits<uint32_t>::max()) {
+  // The callback does its index arithmetic in 32 bits, so split into blocks of
+  // channels that fit, as the stft side does.
+  const int64_t index_limit = stft_index_limit();
+  if (n_frames * n_fft > index_limit) {
     return {};
   }
+  const int64_t chunk = std::min(index_limit / (n_frames * n_fft), channels);
   if (!hipfft_callbacks_available()) {
     return {};
   }
@@ -260,13 +350,17 @@ Tensor istft_c2r_hipfft(const Tensor& self, int64_t n_fft, const Tensor& window,
   cb_data.window = window_.const_data_ptr<float>();
   cb_data.n_fft = static_cast<uint32_t>(n_fft);
 
-  HipFFTParams params(n_fft, channels * n_frames, /*in_stride=*/1,
-      /*in_distance=*/input.stride(1), /*out_stride=*/1, /*out_distance=*/n_fft,
-      HipFFTTransformType::C2R, ScalarType::Float, HipFFTCallbackKind::StoreWindow,
-      fft_normalization_scale(normalization, n_fft));
-
-  run_hipfft_plan(params, input.const_data_ptr(), output.mutable_data_ptr(), &cb_data,
-                  self.device().index());
+  const auto* in = input.const_data_ptr<c10::complex<float>>();
+  auto* out = output.mutable_data_ptr<float>();
+  for (int64_t c0 = 0; c0 < channels; c0 += chunk) {
+    const int64_t n = std::min(chunk, channels - c0);
+    HipFFTParams params(n_fft, n * n_frames, /*in_stride=*/1,
+        /*in_distance=*/input.stride(1), /*out_stride=*/1, /*out_distance=*/n_fft,
+        HipFFTTransformType::C2R, ScalarType::Float, HipFFTCallbackKind::StoreWindow,
+        fft_normalization_scale(normalization, n_fft));
+    run_hipfft_plan(params, in + c0 * input.stride(0), out + c0 * output.stride(0), &cb_data,
+                    self.device().index());
+  }
   return output;
 }
 
@@ -306,6 +400,15 @@ Tensor _istft_c2r_hip(const Tensor& self, int64_t n_fft, const Tensor& window,
   return at::native::_istft_c2r(self, n_fft, window, normalization);
 }
 
+Tensor _istft_c2r_backward_hip(const Tensor& grad_output, int64_t n_fft, const Tensor& window,
+                               int64_t normalization) {
+  auto fused = istft_c2r_backward_hipfft(grad_output, n_fft, window, normalization);
+  if (fused.defined()) {
+    return fused;
+  }
+  return at::native::_istft_c2r_backward(grad_output, n_fft, window, normalization);
+}
+
 } // namespace (anonymous)
 
 // HIP masquerades as CUDA, so this is the key the fused path has to claim. It
@@ -315,6 +418,7 @@ TORCH_LIBRARY_IMPL(aten, CUDA, m) {
   m.impl("_stft_r2c", TORCH_FN(_stft_r2c_hip));
   m.impl("_stft_r2c_backward", TORCH_FN(_stft_r2c_backward_hip));
   m.impl("_istft_c2r", TORCH_FN(_istft_c2r_hip));
+  m.impl("_istft_c2r_backward", TORCH_FN(_istft_c2r_backward_hip));
 }
 
 } // namespace at::native

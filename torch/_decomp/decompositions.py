@@ -1229,6 +1229,29 @@ def _istft_c2r(
     return frames * window
 
 
+@register_decomposition(aten._istft_c2r_backward)
+def _istft_c2r_backward(
+    grad_output: Tensor,
+    n_fft: int,
+    window: Tensor,
+    normalization: int,
+) -> Tensor:
+    gI = torch.ops.aten._fft_r2c(
+        grad_output * window, [grad_output.dim() - 1], normalization, True
+    )
+    double_length = grad_output.shape[-1] - gI.shape[-1]
+    if double_length <= 0:
+        return gI
+    scale = torch.cat(
+        [
+            grad_output.new_ones(1),
+            grad_output.new_full((double_length,), 2.0),
+            grad_output.new_ones(gI.shape[-1] - 1 - double_length),
+        ]
+    )
+    return gI * scale
+
+
 @register_decomposition(aten.unfold_backward)
 @out_wrapper()
 def unfold_backward(

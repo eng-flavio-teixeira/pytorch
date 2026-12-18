@@ -22,6 +22,7 @@
 #include <ATen/ops/_fft_c2r.h>
 #include <ATen/ops/_fft_r2c.h>
 #include <ATen/ops/_istft_c2r.h>
+#include <ATen/ops/_istft_c2r_backward_native.h>
 #include <ATen/ops/_istft_c2r_native.h>
 #include <ATen/ops/_stft_r2c.h>
 #include <ATen/ops/_stft_r2c_backward_native.h>
@@ -912,6 +913,22 @@ Tensor _stft_r2c_backward(const Tensor& grad_output, int64_t n_fft, int64_t hop_
   // it appears in.
   return at::unfold_backward(g_frames, {grad_output.size(0), signal_length}, /*dim=*/1,
                              /*size=*/n_fft, /*step=*/hop_length);
+}
+
+Tensor _istft_c2r_backward(const Tensor& grad_output, int64_t n_fft, const Tensor& window,
+                           int64_t normalization) {
+  // Adjoint of the window, then of the transform. A onesided C2R fills the
+  // bins it was not given by conjugate symmetry, so each bin that has a mirror
+  // outside the onesided range collects its gradient too. Same as
+  // fft_c2r_backward, which lives in the autograd layer and is not reachable
+  // from here.
+  auto gI = at::_fft_r2c(grad_output * window, grad_output.dim() - 1, normalization,
+                         /*onesided=*/true);
+  const auto double_length = grad_output.size(-1) - gI.size(-1);
+  if (double_length > 0) {
+    gI.narrow(-1, 1, double_length).mul_(2);
+  }
+  return gI;
 }
 
 /* Short-time Fourier Transform, for signal analysis.

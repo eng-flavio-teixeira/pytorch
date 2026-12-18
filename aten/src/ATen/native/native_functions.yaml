@@ -5813,6 +5813,14 @@
   dispatch:
     CompositeExplicitAutograd: _stft_r2c_backward
 
+# Gradient of _istft_c2r with respect to its spectrum. Exists as an op because
+# the gradient arrives as an overlapping view of the signal, so a backend can
+# gather it and apply the window inside the transform the same way stft does.
+- func: _istft_c2r_backward(Tensor grad_output, int n_fft, Tensor window, int normalization) -> Tensor
+  variants: function
+  dispatch:
+    CompositeExplicitAutograd: _istft_c2r_backward
+
 # Overload without center & pad mode, needed for forward-compatibility
 - func: stft(Tensor self, int n_fft, int? hop_length=None, int? win_length=None, Tensor? window=None, bool normalized=False, bool? onesided=None, bool? return_complex=None, bool? align_to_window=None) -> Tensor
   variants: function, method
